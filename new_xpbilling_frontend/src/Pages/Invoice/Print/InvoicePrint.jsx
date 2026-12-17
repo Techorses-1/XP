@@ -105,8 +105,8 @@ const InvoicePrint = ({ invoice }) => {
     // HELPER: Hide the product code at the end of a fancy bottle name
     // "GOLD BOTTEL (RB-8003)" → "GOLD BOTTEL"
     // ============================================
-    const getBottleDisplayName = (name = '') =>
-        name.replace(/\s*\(\s*[A-Z]+\s*-?\s*\d+\s*\)\s*$/i, '');
+    // const getBottleDisplayName = (name = '') =>
+    //     name.replace(/\s*\(\s*[A-Z]+\s*-?\s*\d+\s*\)\s*$/i, '');
 
     // ============================================
     // HELPER: Format Date
@@ -354,7 +354,7 @@ const InvoicePrint = ({ invoice }) => {
                                             <td>
                                                 <strong style={{ display: 'block', lineHeight: '16px' }}>{item.productName}</strong>
                                                 {fancyBottles.map(bottle => (
-                                                    <div key={bottle.fancyBottleId} style={fancyLineStyle}> {getBottleDisplayName(bottle.name)} × {bottle.quantity}</div>
+                                                    <div key={bottle.fancyBottleId} style={fancyLineStyle}> {bottle.name} × {bottle.quantity}</div>
                                                 ))}
                                             </td>
                                             <td>
