@@ -141,6 +141,8 @@ const Navbar = ({
         return 'Dispenser Inventory Management';
       case '/inventory/bottles':
         return 'Bottles Inventory Management';
+      case '/inventory/fancy-bottles':
+        return 'Fancy Bottles Inventory Management';
       case '/inventory/exclusive':
         return 'Exclusive Inventory Management';
       case '/dashboard':
@@ -237,6 +239,13 @@ const Navbar = ({
           icon: <TbBottle />,
           title: "Bottles Inventory",
           path: "/inventory/bottles",
+          permission: "inventory"
+        },
+        {
+          id: 'inventory-fancy-bottles',
+          icon: <FaBox />,
+          title: "Fancy Bottles",
+          path: "/inventory/fancy-bottles",
           permission: "inventory"
         },
         {

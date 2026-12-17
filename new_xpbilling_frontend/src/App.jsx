@@ -19,6 +19,7 @@ import Invoice from "./Pages/Invoice/Invoice";
 import Dashboard from "./Pages/Dashboard/Dashboard";
 import Reports from "./Pages/Reports/Reports";
 import Logs from "./Pages/Logs/Logs";
+import FancyBottleInventory from "./Pages/Inventory/FancyBottle/FancyBottleInventory";
 
 function App() {
   return (
@@ -108,6 +109,15 @@ function App() {
                 </PermissionRoute>
               </ProtectedRoute>
             } />
+
+            <Route path="/inventory/fancy-bottles" element={
+              <ProtectedRoute>
+                <PermissionRoute requiredPermission="inventory">
+                  <FancyBottleInventory />
+                </PermissionRoute>
+              </ProtectedRoute>
+            } />
+
             <Route path="/inventory/xp" element={
               <ProtectedRoute>
                 <PermissionRoute requiredPermission="inventory">

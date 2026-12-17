@@ -3938,3 +3938,266 @@ $border-radius-sm: 8px;
         font-size: 12.5px;
     }
 }
+
+
+// ============================================
+// FANCY BOTTLES (Dispenser add-on)
+// ============================================
+
+// ── Sub-row under each dispenser item ──
+.inv-fancy-row {
+    td {
+        padding: 0 !important;
+        border-bottom: 1px solid #f0f2f8;
+        background: #fafbff;
+    }
+}
+
+// ── Box holding all fancy lines + add button ──
+.inv-fancy-box {
+    padding: 12px 16px 14px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-left: 3px solid #5a3ec8;
+    background: #f6f4ff;
+}
+
+// ── One fancy bottle line ──
+.inv-fancy-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    background: $white;
+    border: 1px solid #eceef6;
+    border-radius: $border-radius-sm;
+    padding: 8px 14px;
+    transition: border-color 0.2s, box-shadow 0.2s;
+
+    &:hover {
+        border-color: $primary-light;
+        box-shadow: 0 2px 8px rgba(63, 63, 145, 0.06);
+    }
+
+    .inv-fancy-name {
+        font-family: 'Roboto', sans-serif;
+        font-size: 13px;
+        font-weight: 700;
+        color: $primary-dark;
+        min-width: 140px;
+        flex: 1 1 140px;
+    }
+
+    label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-family: 'Roboto', sans-serif;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #888;
+        white-space: nowrap;
+
+        .inv-edit-input {
+            width: 64px;
+            padding: 4px 6px;
+            border: 1.5px solid #e3e8f0;
+            border-radius: 4px;
+            font-family: 'Open Sans', sans-serif;
+            font-size: 13px;
+            text-align: center;
+            transition: border-color 0.2s;
+
+            &:focus {
+                outline: none;
+                border-color: $primary-light;
+                box-shadow: 0 0 0 3px rgba(106, 106, 197, 0.12);
+            }
+        }
+
+        .inv-unit-price-input {
+            width: 80px;
+        }
+    }
+
+    > strong {
+        font-family: 'Roboto', sans-serif;
+        font-size: 13.5px;
+        font-weight: 700;
+        color: $success-color;
+        white-space: nowrap;
+        margin-left: auto;
+    }
+
+    .inv-remove-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        border: none;
+        border-radius: 6px;
+        background: $danger-color;
+        color: $white;
+        cursor: pointer;
+        font-size: 11px;
+        transition: all 0.2s;
+
+        &:hover {
+            background: #c82333;
+            transform: translateY(-1px);
+        }
+    }
+}
+
+// ── Action row: add-fancy button / picker + hint ──
+.inv-fancy-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+
+    .inv-hint {
+        margin: 0;
+        font-size: 11.5px;
+        color: #8a8fa8;
+        white-space: nowrap;
+    }
+}
+
+// ── Add Fancy Bottle button ──
+.inv-add-fancy-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: linear-gradient(135deg, #5a3ec8, #8b7ad6);
+    color: $white;
+    border: none;
+    padding: 7px 16px;
+    border-radius: 50px;
+    font-family: 'Roboto', sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.22s ease;
+    box-shadow: 0 3px 8px rgba(90, 62, 200, 0.25);
+    white-space: nowrap;
+
+    &:hover {
+        background: linear-gradient(135deg, #4a32b0, #6a4dc8);
+        box-shadow: 0 5px 14px rgba(90, 62, 200, 0.35);
+        transform: translateY(-1px);
+    }
+
+    &:active {
+        transform: translateY(0);
+    }
+
+    svg {
+        font-size: 11px;
+    }
+}
+
+// ── Picker wrapper (react-select mounted inline) ──
+.inv-fancy-picker {
+    flex: 1 1 260px;
+    min-width: 220px;
+    max-width: 360px;
+}
+
+// ── Fancy detail line inside InvoiceDetailsModal table ──
+.inv-fancy-detail {
+    font-family: 'Open Sans', sans-serif;
+    font-size: 11.5px;
+    color: #6a6ac5;
+    font-weight: 600;
+    margin-top: 3px;
+    padding-left: 10px;
+    border-left: 2px solid #d5d0f0;
+    line-height: 1.5;
+
+    &:first-of-type {
+        margin-top: 6px;
+    }
+}
+
+// ============================================
+// RESPONSIVE — FANCY BOTTLES
+// ============================================
+@media screen and (max-width: 768px) {
+    .inv-fancy-box {
+        padding: 10px 12px 12px 16px;
+    }
+
+    .inv-fancy-line {
+        gap: 8px 10px;
+        padding: 8px 10px;
+
+        .inv-fancy-name {
+            flex: 1 1 100%;
+            min-width: 0;
+        }
+
+        > strong {
+            margin-left: 0;
+        }
+    }
+
+    .inv-fancy-actions {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+
+        .inv-add-fancy-btn {
+            width: 100%;
+            justify-content: center;
+        }
+
+        .inv-fancy-picker {
+            max-width: 100%;
+            width: 100%;
+        }
+
+        .inv-hint {
+            text-align: center;
+            white-space: normal;
+        }
+    }
+}
+
+@media screen and (max-width: 480px) {
+    .inv-fancy-box {
+        padding: 8px 10px 10px 12px;
+    }
+
+    .inv-fancy-line {
+        padding: 6px 8px;
+
+        label {
+            font-size: 10.5px;
+
+            .inv-edit-input {
+                width: 54px;
+                font-size: 12px;
+            }
+
+            .inv-unit-price-input {
+                width: 68px;
+            }
+        }
+
+        > strong {
+            font-size: 12.5px;
+        }
+    }
+
+    .inv-add-fancy-btn {
+        padding: 6px 14px;
+        font-size: 11px;
+    }
+
+    .inv-fancy-detail {
+        font-size: 11px;
+    }
+}

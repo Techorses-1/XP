@@ -14,6 +14,12 @@ const User = require("../models/user");
 const jwt = require("jsonwebtoken");
 const GlobalCounter = require("../models/globalCounter");
 const { logSuccess, logFailed } = require("../utils/logHelper");
+const {
+    buildFancyLines,
+    checkFancyStock,
+    reduceFancyBottles,
+    returnFancyBottles
+} = require("../utils/fancyBottlesHelper");
 
 // ============================================
 // CONSTANTS
@@ -54,6 +60,82 @@ const checkInvoicePermission = (req, res, next) => {
             message: 'Access denied. Invoice permission required.'
         });
     }
+};
+
+// ============================================
+// HELPERS: Fancy bottle + combined stock checks
+// ============================================
+const getBottleItemTypes = (mlSize) => (mlSize === '3' || mlSize === '6' || mlSize === '12')
+    ? ['Bottle', 'Cap', 'Roll on', 'Box']
+    : (mlSize === '30' || mlSize === '60')
+        ? ['Bottle', 'Cap', 'Pump', 'Box', 'collar']
+        : ['Bottle', 'Cap', 'Pump', 'Box'];
+
+// Dispenser pieces that use normal bottles (the rest are fancy)
+const getNormalQty = (item) =>
+    item.quantity - (item.fancyBottles || []).reduce((sum, b) => sum + b.quantity, 0);
+
+// Total XP oil (KG) and normal bottle sets needed by packages + dispenser items
+const getStockDemand = async (packages, dispensers) => {
+    const xp = {};
+    const bottles = {};
+    const add = (map, key, value) => { map[key] = (map[key] || 0) + value; };
+    const fragranceBase = await XPInventory.findOne({ productName: "FRAGRANCE BASE" });
+
+    for (const pkg of packages) {
+        const qty = pkg.quantity || 1;
+        for (const oil of pkg.xpOilItems || []) {
+            const product = await XPInventory.findOne({ xpId: oil.xpId });
+            add(xp, oil.xpId, (oil.ml * qty) / (product?.density || 1000));
+        }
+        if (fragranceBase && pkg.alcoholQty) {
+            add(xp, fragranceBase.xpId, (pkg.alcoholQty * qty) / (fragranceBase.density || 820));
+        }
+        if (pkg.bottleML) add(bottles, String(pkg.bottleML), qty);
+    }
+
+    for (const item of dispensers) {
+        add(xp, item.xpId, (item.totalML || item.ml * item.quantity) / 1000);
+        const normalQty = getNormalQty(item);
+        if (normalQty > 0) add(bottles, String(item.ml), normalQty);
+    }
+
+    return { xp, bottles };
+};
+
+// Throws if stock is short. "credit" = stock that will be returned first (invoice edit)
+const checkStockDemand = async (demand, credit = { xp: {}, bottles: {} }) => {
+    for (const [xpId, requiredKG] of Object.entries(demand.xp)) {
+        const product = await XPInventory.findOne({ xpId });
+        const available = (product?.quantity || 0) + (credit.xp[xpId] || 0);
+        if (!product || available < requiredKG) {
+            throw new Error(`Insufficient stock for ${product?.productName || xpId}. Available: ${available} KG, Required: ${requiredKG} KG`);
+        }
+    }
+
+    for (const [mlSize, required] of Object.entries(demand.bottles)) {
+        for (const itemType of getBottleItemTypes(mlSize)) {
+            const stock = await BottlesInventory.findOne({ mlSize, itemType });
+            const available = (stock?.quantity || 0) + (credit.bottles[mlSize] || 0);
+            if (!stock || available < required) {
+                throw new Error(`Insufficient ${mlSize}ml ${itemType} stock. Available: ${available}, Required: ${required}`);
+            }
+        }
+    }
+};
+
+const rejectInvoice = async (req, res, action, message) => {
+    console.log("❌", message);
+    await logFailed({
+        module: 'Invoice',
+        userId: req.user.userId,
+        userName: req.user.name,
+        userEmail: req.user.email,
+        action,
+        heading: action === 'Create' ? 'Invoice Creation Failed' : 'Invoice Update Failed',
+        description: message
+    });
+    return res.status(400).json({ message });
 };
 
 // ============================================
@@ -863,6 +945,10 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                     message: "Customer not found in this workshop"
                 });
             }
+            // Checked here so nothing is saved or reduced for a repeat invoice
+            if (customerInWorkshop.invoiceCreated === true) {
+                return rejectInvoice(req, res, 'Create', 'Customer already has an invoice for this workshop');
+            }
             console.log("✅ Customer found in workshop");
             console.log("  📅 Workshop Date:", selectedWorkshop.date);
             console.log("  🕐 Workshop Time:", selectedWorkshop.startTime, "-", selectedWorkshop.endTime);
@@ -1337,6 +1423,17 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                 }
                 console.log(`  ✅ XP Oil found: ${xpOil.productName}`);
 
+                if (dispenserItemsData.some(d => d.xpId === xpId && d.ml === ml)) {
+                    return rejectInvoice(req, res, 'Create', `${xpOil.productName} ${ml}ml is added more than once`);
+                }
+
+                let fancy;
+                try {
+                    fancy = await buildFancyLines(item.fancyBottles, ml, quantity);
+                } catch (error) {
+                    return rejectInvoice(req, res, 'Create', error.message);
+                }
+
                 const totalML = ml * quantity;
                 const requiredKG = totalML / 1000;
                 console.log(`  📊 Total ML: ${totalML}ml | Required KG: ${requiredKG}KG`);
@@ -1365,10 +1462,10 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                     : (mlSize === '30' || mlSize === '60')
                         ? ['Bottle', 'Cap', 'Pump', 'Box', 'collar']
                         : ['Bottle', 'Cap', 'Pump', 'Box'];
-                for (const itemType of bottleItems) {
+                for (const itemType of (fancy.normalQty > 0 ? bottleItems : [])) {
                     const bottleStock = await BottlesInventory.findOne({ mlSize, itemType });
-                    if (!bottleStock || bottleStock.quantity < quantity) {
-                        console.log(`❌ Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${quantity}`);
+                    if (!bottleStock || bottleStock.quantity < fancy.normalQty) {
+                        console.log(`❌ Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${fancy.normalQty}`);
                         await logFailed({
                             module: 'Invoice',
                             userId: req.user.userId,
@@ -1376,10 +1473,10 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                             userEmail: req.user.email,
                             action: 'Create',
                             heading: 'Invoice Creation Failed',
-                            description: `Insufficient ${mlSize}ml ${itemType} stock for dispenser. Available: ${bottleStock?.quantity || 0}, Required: ${quantity}`
+                            description: `Insufficient ${mlSize}ml ${itemType} stock for dispenser. Available: ${bottleStock?.quantity || 0}, Required: ${fancy.normalQty}`
                         });
                         return res.status(400).json({
-                            message: `Insufficient ${mlSize}ml ${itemType} stock for dispenser. Available: ${bottleStock?.quantity || 0}, Required: ${quantity}`
+                            message: `Insufficient ${mlSize}ml ${itemType} stock for dispenser. Available: ${bottleStock?.quantity || 0}, Required: ${fancy.normalQty}`
                         });
                     }
                     console.log(`  ✅ ${itemType}: ${bottleStock.quantity} available`);
@@ -1396,8 +1493,10 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                 const baseUnitPrice = unitPrice !== undefined && unitPrice > 0 ? unitPrice : dbPrice;
 
                 const itemDiscountPercent = discount !== undefined ? discount : 0;
-                const originalTotal = baseUnitPrice * quantity;
-                const discountAmount = (originalTotal * itemDiscountPercent) / 100;
+                const oilTotal = baseUnitPrice * quantity;
+                // Discount on oil only, fancy bottles are added on top
+                const discountAmount = (oilTotal * itemDiscountPercent) / 100;
+                const originalTotal = oilTotal + fancy.fancyTotal;
                 const finalPrice = originalTotal - discountAmount;
 
                 console.log(`  💰 DB Price: ₹${dbPrice}/ml`);
@@ -1417,6 +1516,8 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                     sellingPrice12ml: xpOil.sellingPrice12ml || 0,
                     discount: itemDiscountPercent,
                     discountAmount: discountAmount,
+                    fancyBottles: fancy.lines,
+                    fancyTotal: fancy.fancyTotal,
                     originalPrice: originalTotal,
                     finalPrice: finalPrice,
                     totalML: totalML
@@ -1426,27 +1527,20 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
                 totalDispenserDiscount += discountAmount;
                 hasDispenser = true;
 
-                // ✅ REDUCE XP Inventory
-                await reduceXPOil(
-                    xpOil.xpId,
-                    totalML,
-                    req.user,
-                    'Invoice - Dispenser',
-                    `Reduced for invoice ${invoiceNumber} (${xpOil.productName}: ${ml}ml × ${quantity})`
-                );
-
-                // ✅ REDUCE BOTTLE INVENTORY FOR DISPENSERS
-                await reduceBottlesInventory(
-                    ml.toString(),
-                    quantity,
-                    req.user,
-                    'Invoice - Dispenser',
-                    `Reduced for invoice ${invoiceNumber} (Dispenser: ${xpOil.productName}, ${ml}ml × ${quantity})`
-                );
             }
-            console.log("  ✅ All dispenser items validated and inventory reduced");
+            console.log("  ✅ All dispenser items validated");
         } else {
             console.log("  ℹ️ No dispenser items provided");
+        }
+
+        // ============================================
+        // 4a. FINAL STOCK CHECK (all lines together, before reducing anything)
+        // ============================================
+        try {
+            await checkFancyStock(dispenserItemsData.flatMap(d => d.fancyBottles));
+            await checkStockDemand(await getStockDemand(packageItemsData, dispenserItemsData));
+        } catch (error) {
+            return rejectInvoice(req, res, 'Create', error.message);
         }
 
         // ============================================
@@ -1719,6 +1813,21 @@ router.post("/create", auth, checkInvoicePermission, async (req, res) => {
         }
 
         // ============================================
+        // 11a. REDUCE DISPENSER INVENTORIES
+        // ============================================
+        for (const item of dispenserItemsData) {
+            const note = `Reduced for invoice ${invoiceNumber} (Dispenser: ${item.productName}, ${item.ml}ml × ${item.quantity})`;
+
+            await reduceXPOil(item.xpId, item.totalML, req.user, 'Invoice - Dispenser', note);
+
+            const normalQty = getNormalQty(item);
+            if (normalQty > 0) {
+                await reduceBottlesInventory(item.ml.toString(), normalQty, req.user, 'Invoice - Dispenser', note);
+            }
+            await reduceFancyBottles(item.fancyBottles, req.user, invoiceNumber);
+        }
+
+        // ============================================
         // 12. LOG SUCCESS
         // ============================================
         console.log("\n✅ INVOICE CREATION COMPLETED SUCCESSFULLY");
@@ -1892,10 +2001,6 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
             // ============================================
             // ✅ AGGREGATE STOCK DEMAND — only for NEW or CHANGED packages
             // ============================================
-            const aggregatedXP = {};
-            let aggregatedFragranceBaseML = 0;
-            const aggregatedBottles = {};
-
             // First determine which items need to be "reduced"
             const itemsNeedingReduction = [];
 
@@ -2009,134 +2114,6 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 // This item needs reduction — add to aggregation
                 itemsNeedingReduction.push(pkgInput);
             }
-
-            // Aggregate demand for items needing reduction
-            for (const pkgInput of itemsNeedingReduction) {
-                const qty = parseInt(pkgInput.quantity) || 1;
-                for (const xp of (pkgInput.xpOilItems || [])) {
-                    if (xp.xpId) {
-                        const ml = parseFloat(xp.ml) || 0;
-                        aggregatedXP[xp.xpId] = (aggregatedXP[xp.xpId] || 0) + (ml * qty);
-                    }
-                }
-                if (pkgInput.fragranceBaseML) {
-                    aggregatedFragranceBaseML += (parseFloat(pkgInput.fragranceBaseML) || 0) * qty;
-                }
-            }
-
-            // ============================================
-            // ✅ AGGREGATED STOCK VALIDATION (only for items needing reduction)
-            // ============================================
-            console.log("\n🔍 Aggregated Stock Validation (for new/changed items)...");
-
-            if (aggregatedFragranceBaseML > 0) {
-                const totalAlcoholKG = aggregatedFragranceBaseML / 820;
-                const alcoholProduct = await XPInventory.findOne({ productName: "FRAGRANCE BASE" });
-                if (!alcoholProduct) {
-                    console.log("❌ FRAGRANCE BASE not found");
-                    await logFailed({
-                        module: 'Invoice',
-                        userId: req.user.userId,
-                        userName: req.user.name,
-                        userEmail: req.user.email,
-                        action: 'Update',
-                        heading: 'Invoice Update Failed',
-                        description: 'FRAGRANCE BASE not found in inventory'
-                    });
-                    return res.status(404).json({
-                        message: "FRAGRANCE BASE not found in inventory"
-                    });
-                }
-                if (alcoholProduct.quantity < totalAlcoholKG) {
-                    console.log("❌ Insufficient Fragrance Base stock");
-                    await logFailed({
-                        module: 'Invoice',
-                        userId: req.user.userId,
-                        userName: req.user.name,
-                        userEmail: req.user.email,
-                        action: 'Update',
-                        heading: 'Invoice Update Failed',
-                        description: `Insufficient Fragrance Base stock. Available: ${alcoholProduct.quantity} KG, Required: ${totalAlcoholKG} KG`
-                    });
-                    return res.status(400).json({
-                        message: `Insufficient Fragrance Base stock. Available: ${alcoholProduct.quantity} KG, Required: ${totalAlcoholKG} KG (${aggregatedFragranceBaseML} ML)`
-                    });
-                }
-                console.log("  ✅ Fragrance Base stock sufficient");
-            }
-
-            for (const [xpId, totalML] of Object.entries(aggregatedXP)) {
-                if (totalML <= 0) continue;
-                const xpOil = await XPInventory.findOne({ xpId });
-                if (!xpOil) {
-                    console.log("❌ XP Oil not found:", xpId);
-                    await logFailed({
-                        module: 'Invoice',
-                        userId: req.user.userId,
-                        userName: req.user.name,
-                        userEmail: req.user.email,
-                        action: 'Update',
-                        heading: 'Invoice Update Failed',
-                        description: `XP Oil not found: ${xpId}`
-                    });
-                    return res.status(404).json({
-                        message: `XP Oil not found: ${xpId}`
-                    });
-                }
-                const requiredKG = totalML / (xpOil.density || 1000);
-                if (xpOil.quantity < requiredKG) {
-                    console.log(`❌ Insufficient stock for ${xpOil.productName}`);
-                    await logFailed({
-                        module: 'Invoice',
-                        userId: req.user.userId,
-                        userName: req.user.name,
-                        userEmail: req.user.email,
-                        action: 'Update',
-                        heading: 'Invoice Update Failed',
-                        description: `Insufficient stock for ${xpOil.productName}. Available: ${xpOil.quantity} KG, Required: ${requiredKG} KG (${totalML} ML)`
-                    });
-                    return res.status(400).json({
-                        message: `Insufficient stock for ${xpOil.productName}. Available: ${xpOil.quantity} KG, Required: ${requiredKG} KG (${totalML} ML)`
-                    });
-                }
-            }
-            console.log("  ✅ All XP Oils stock sufficient");
-
-            // Bottles — aggregate mlSize demand from itemsNeedingReduction
-            for (const pkgInput of itemsNeedingReduction) {
-                const qty = parseInt(pkgInput.quantity) || 1;
-                const selectedPackage = await Package.findOne({ packageId: pkgInput.packageId, isActive: true });
-                if (!selectedPackage) continue;
-                const mlSize = selectedPackage.bottleML.toString();
-                aggregatedBottles[mlSize] = (aggregatedBottles[mlSize] || 0) + qty;
-            }
-
-            for (const [mlSize, totalQty] of Object.entries(aggregatedBottles)) {
-                const bottleItems = (mlSize === '3' || mlSize === '6' || mlSize === '12')
-                    ? ['Bottle', 'Cap', 'Roll on', 'Box']
-                    : (mlSize === '30' || mlSize === '60')
-                        ? ['Bottle', 'Cap', 'Pump', 'Box', 'collar']
-                        : ['Bottle', 'Cap', 'Pump', 'Box'];
-                for (const itemType of bottleItems) {
-                    const bottleStock = await BottlesInventory.findOne({ mlSize, itemType });
-                    if (!bottleStock || bottleStock.quantity < totalQty) {
-                        console.log(`❌ Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${totalQty}`);
-                        await logFailed({
-                            module: 'Invoice',
-                            userId: req.user.userId,
-                            userName: req.user.name,
-                            userEmail: req.user.email,
-                            action: 'Update',
-                            heading: 'Invoice Update Failed',
-                            description: `Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${totalQty}`
-                        });
-                        return res.status(400).json({
-                            message: `Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${totalQty}`
-                        });
-                    }
-                }
-            }
-            console.log("  ✅ All bottle stock sufficient");
 
             // ============================================
             // Now loop itemsNeedingReduction, validate individually + build packageItemsData
@@ -2417,49 +2394,19 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                     });
                 }
 
+                if (newDispenserItems.some(d => d.xpId === xpId && d.ml === ml)) {
+                    return rejectInvoice(req, res, 'Update', `${xpOil.productName} ${ml}ml is added more than once`);
+                }
+
+                let fancy;
+                try {
+                    fancy = await buildFancyLines(item.fancyBottles, ml, quantity);
+                } catch (error) {
+                    return rejectInvoice(req, res, 'Update', error.message);
+                }
+
                 const totalML = ml * quantity;
                 const requiredKG = totalML / 1000;
-
-                if (xpOil.quantity < requiredKG) {
-                    console.log(`❌ Insufficient stock. Available: ${xpOil.quantity}KG, Required: ${requiredKG}KG`);
-                    await logFailed({
-                        module: 'Invoice',
-                        userId: req.user.userId,
-                        userName: req.user.name,
-                        userEmail: req.user.email,
-                        action: 'Update',
-                        heading: 'Invoice Update Failed',
-                        description: `Insufficient stock for ${xpOil.productName}. Available: ${xpOil.quantity} KG, Required: ${requiredKG} KG (${totalML} ML)`
-                    });
-                    return res.status(400).json({
-                        message: `Insufficient stock for ${xpOil.productName}. Available: ${xpOil.quantity} KG, Required: ${requiredKG} KG (${totalML} ML)`
-                    });
-                }
-
-                const mlSize = ml.toString();
-                const bottleItems = (mlSize === '3' || mlSize === '6' || mlSize === '12')
-                    ? ['Bottle', 'Cap', 'Roll on', 'Box']
-                    : (mlSize === '30' || mlSize === '60')
-                        ? ['Bottle', 'Cap', 'Pump', 'Box', 'collar']
-                        : ['Bottle', 'Cap', 'Pump', 'Box'];
-                for (const itemType of bottleItems) {
-                    const bottleStock = await BottlesInventory.findOne({ mlSize, itemType });
-                    if (!bottleStock || bottleStock.quantity < quantity) {
-                        console.log(`❌ Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${quantity}`);
-                        await logFailed({
-                            module: 'Invoice',
-                            userId: req.user.userId,
-                            userName: req.user.name,
-                            userEmail: req.user.email,
-                            action: 'Update',
-                            heading: 'Invoice Update Failed',
-                            description: `Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${quantity}`
-                        });
-                        return res.status(400).json({
-                            message: `Insufficient ${mlSize}ml ${itemType} stock. Available: ${bottleStock?.quantity || 0}, Required: ${quantity}`
-                        });
-                    }
-                }
 
                 let dbPrice;
                 if (ml === 3) {
@@ -2472,8 +2419,10 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 const baseUnitPrice = unitPrice !== undefined && unitPrice > 0 ? unitPrice : dbPrice;
 
                 const itemDiscountPercent = discount !== undefined ? discount : 0;
-                const originalTotal = baseUnitPrice * quantity;
-                const discountAmount = (originalTotal * itemDiscountPercent) / 100;
+                const oilTotal = baseUnitPrice * quantity;
+                // Discount on oil only, fancy bottles are added on top
+                const discountAmount = (oilTotal * itemDiscountPercent) / 100;
+                const originalTotal = oilTotal + fancy.fancyTotal;
                 const finalPrice = originalTotal - discountAmount;
 
                 newDispenserItems.push({
@@ -2487,6 +2436,8 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                     sellingPrice12ml: xpOil.sellingPrice12ml || 0,
                     discount: itemDiscountPercent,
                     discountAmount: discountAmount,
+                    fancyBottles: fancy.lines,
+                    fancyTotal: fancy.fancyTotal,
                     originalPrice: originalTotal,
                     finalPrice: finalPrice,
                     totalML: totalML
@@ -2514,7 +2465,7 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
 
         // Build a map of new incoming lineIds
         const newLineIdsSet = new Set(
-            packageItems.map(p => p.lineId).filter(Boolean)
+            (packageItems || []).map(p => p.lineId).filter(Boolean)
         );
 
         // Also identify changed lineIds (those in both old and new, but content differs)
@@ -2537,6 +2488,74 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 })
                 .map(p => p.lineId)
         );
+
+        // ============================================
+        // All validations BEFORE any stock is touched
+        // ============================================
+        let promo = null;
+        if (promoCode) {
+            console.log("  🏷️ Promo Code:", promoCode);
+            promo = await PromoCode.findOne({
+                code: promoCode.toUpperCase(),
+                isActive: true,
+                isExpired: false
+            });
+
+            if (!promo) {
+                console.log("❌ Invalid or expired promo code:", promoCode);
+                await logFailed({
+                    module: 'Invoice',
+                    userId: req.user.userId,
+                    userName: req.user.name,
+                    userEmail: req.user.email,
+                    action: 'Update',
+                    heading: 'Invoice Update Failed',
+                    description: 'Invalid or expired promo code'
+                });
+                return res.status(400).json({
+                    message: "Invalid or expired promo code"
+                });
+            }
+
+            const nowPromo = new Date();
+            if (promo.startDate > nowPromo || promo.endDate < nowPromo) {
+                console.log("❌ Promo code not active for current date");
+                await logFailed({
+                    module: 'Invoice',
+                    userId: req.user.userId,
+                    userName: req.user.name,
+                    userEmail: req.user.email,
+                    action: 'Update',
+                    heading: 'Invoice Update Failed',
+                    description: 'Promo code not active for current date'
+                });
+                return res.status(400).json({
+                    message: "Promo code not active for current date"
+                });
+            }
+
+        }
+
+        const returningPackages = originalPackageItems.filter(
+            p => !newLineIdsSet.has(p.lineId) || changedLineIds.has(p.lineId)
+        );
+        const reducingPackages = newPackageItemsData.filter(
+            p => !p.lineId || !oldByLineId[p.lineId] || changedLineIds.has(p.lineId)
+        );
+        const oldDispensers = originalInvoice.dispenserItems || [];
+
+        try {
+            await checkFancyStock(
+                newDispenserItems.flatMap(d => d.fancyBottles),
+                oldDispensers.flatMap(d => d.fancyBottles || [])
+            );
+            await checkStockDemand(
+                await getStockDemand(reducingPackages, newDispenserItems),
+                await getStockDemand(returningPackages, oldDispensers)
+            );
+        } catch (error) {
+            return rejectInvoice(req, res, 'Update', error.message);
+        }
 
         // Now loop OLD packages and decide: return or skip
         for (const oldPkg of originalPackageItems) {
@@ -2571,7 +2590,7 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 await returnAlcohol(
                     totalFragranceToReturn,
                     req.user,
-                    `Invoice Edit - ${reason} - Return`,
+                    'Invoice Edit - Return',
                     `Returned for invoice ${invoiceNumber} (Old package ${reason}: ${oldPkg.packageName})`
                 );
                 inventoryChanges.push({ type: `Fragrance Base Returned (${reason})`, details: totalFragranceToReturn });
@@ -2583,7 +2602,7 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 oldPkg.bottleML.toString(),
                 qty,
                 req.user,
-                `Invoice Edit - ${reason} - Return`,
+                'Invoice Edit - Return',
                 `Returned for invoice ${invoiceNumber} (Old package ${reason}: ${oldPkg.packageName})`
             );
             inventoryChanges.push({ type: `Bottles Returned (${reason})`, details: oldPkg.bottleML });
@@ -2659,13 +2678,17 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 'Invoice Edit - Return',
                 `Returned for invoice ${invoiceNumber} (Dispenser: ${oldItem.productName})`
             );
-            await returnBottlesInventory(
-                oldItem.ml.toString(),
-                oldItem.quantity,
-                req.user,
-                'Invoice Edit - Return',
-                `Returned for invoice ${invoiceNumber} (Dispenser bottles: ${oldItem.productName})`
-            );
+            const oldNormalQty = getNormalQty(oldItem);
+            if (oldNormalQty > 0) {
+                await returnBottlesInventory(
+                    oldItem.ml.toString(),
+                    oldNormalQty,
+                    req.user,
+                    'Invoice Edit - Return',
+                    `Returned for invoice ${invoiceNumber} (Dispenser bottles: ${oldItem.productName})`
+                );
+            }
+            await returnFancyBottles(oldItem.fancyBottles, req.user, invoiceNumber, 'Invoice Edit - Return');
             inventoryChanges.push({ type: 'Dispenser Returned (Old)', details: oldItem });
         }
         if (oldDispenserItems.length > 0) {
@@ -2682,13 +2705,17 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
                 'Invoice Edit - Reduction',
                 `Reduced for invoice ${invoiceNumber} (Dispenser: ${newItem.productName})`
             );
-            await reduceBottlesInventory(
-                newItem.ml.toString(),
-                newItem.quantity,
-                req.user,
-                'Invoice Edit - Reduction',
-                `Reduced for invoice ${invoiceNumber} (Dispenser bottles: ${newItem.productName})`
-            );
+            const newNormalQty = getNormalQty(newItem);
+            if (newNormalQty > 0) {
+                await reduceBottlesInventory(
+                    newItem.ml.toString(),
+                    newNormalQty,
+                    req.user,
+                    'Invoice Edit - Reduction',
+                    `Reduced for invoice ${invoiceNumber} (Dispenser bottles: ${newItem.productName})`
+                );
+            }
+            await reduceFancyBottles(newItem.fancyBottles, req.user, invoiceNumber, 'Invoice Edit - Reduction');
             inventoryChanges.push({ type: 'Dispenser Reduced (New)', details: newItem });
         }
         if (newDispenserItems.length > 0) {
@@ -2709,47 +2736,7 @@ router.put("/update/:invoiceId", auth, checkInvoicePermission, async (req, res) 
         let promoDiscountAmount = 0;
         let afterPromo = subtotalWithoutGST;
 
-        if (promoCode) {
-            console.log("  🏷️ Promo Code:", promoCode);
-            const promo = await PromoCode.findOne({
-                code: promoCode.toUpperCase(),
-                isActive: true,
-                isExpired: false
-            });
-
-            if (!promo) {
-                console.log("❌ Invalid or expired promo code:", promoCode);
-                await logFailed({
-                    module: 'Invoice',
-                    userId: req.user.userId,
-                    userName: req.user.name,
-                    userEmail: req.user.email,
-                    action: 'Update',
-                    heading: 'Invoice Update Failed',
-                    description: 'Invalid or expired promo code'
-                });
-                return res.status(400).json({
-                    message: "Invalid or expired promo code"
-                });
-            }
-
-            const nowPromo = new Date();
-            if (promo.startDate > nowPromo || promo.endDate < nowPromo) {
-                console.log("❌ Promo code not active for current date");
-                await logFailed({
-                    module: 'Invoice',
-                    userId: req.user.userId,
-                    userName: req.user.name,
-                    userEmail: req.user.email,
-                    action: 'Update',
-                    heading: 'Invoice Update Failed',
-                    description: 'Promo code not active for current date'
-                });
-                return res.status(400).json({
-                    message: "Promo code not active for current date"
-                });
-            }
-
+        if (promo) {
             promoDiscountAmount = (subtotalWithoutGST * promo.discount) / 100;
             afterPromo = subtotalWithoutGST - promoDiscountAmount;
             console.log(`  ✅ Promo valid: ${promo.code} | ${promo.discount}% discount`);
@@ -3287,6 +3274,7 @@ router.get("/export", auth, async (req, res) => {
                         'XP Oil Name': '',
                         'XP Oil ML': '',
                         'Fragrance Base Used': '',
+                        'Fancy Bottles': '',
                         'Promo Code': inv.hasPromo ? inv.promoApplied?.code || 'N/A' : 'N/A',
                         'Loyalty Earned': inv.loyaltyCoinsEarned || 0,
                         'Loyalty Used': inv.loyaltyCoinsUsed || 0
@@ -3391,13 +3379,16 @@ router.get("/export", auth, async (req, res) => {
                         'Product Name': item.productName || 'N/A',
                         'ML': item.ml || 'N/A',
                         'Quantity': item.quantity || 0,
-                        'Unit Price': `₹${(pricePerUnit || 0).toFixed(2)}`,
+                        'Unit Price': `₹${(item.unitPrice || pricePerUnit || 0).toFixed(2)}`,
                         'Discount %': `${item.discount || 0}%`,
                         'Discount Amount': `₹${(item.discountAmount || 0).toFixed(2)}`,
                         'Final Price': `₹${(item.finalPrice || 0).toFixed(2)}`,
                         'XP Oil Name': 'N/A',
                         'XP Oil ML': 'N/A',
                         'Fragrance Base Used': 'N/A',
+                        'Fancy Bottles': (item.fancyBottles || [])
+                            .map(f => `${f.name} × ${f.quantity} @ ₹${f.sellingPrice}`)
+                            .join(', ') || '-',
                         'Promo Code': '',
                         'Loyalty Earned': '',
                         'Loyalty Used': ''
@@ -3478,7 +3469,8 @@ router.get("/export", auth, async (req, res) => {
             { wch: 18 },  // Fragrance Base Used
             { wch: 15 },  // Promo Code
             { wch: 15 },  // Loyalty Earned
-            { wch: 15 }   // Loyalty Used
+            { wch: 15 },  // Loyalty Used
+            { wch: 35 }   // Fancy Bottles
         ];
         XLSX.utils.book_append_sheet(wb, ws2, 'Invoice Details');
 
@@ -3621,6 +3613,7 @@ router.delete("/delete/:invoiceId", auth, checkInvoicePermission, async (req, re
             alcohol: 0,
             dispenser: 0,
             bottles: 0,
+            fancyBottles: 0,
             xpOilDetails: []
         };
 
@@ -3719,15 +3712,21 @@ router.delete("/delete/:invoiceId", auth, checkInvoicePermission, async (req, re
                 inventoryReturned.dispenser += item.totalML || (item.ml * item.quantity);
                 console.log(`    ✅ XP Oil returned: ${item.totalML || (item.ml * item.quantity)}ml (${item.productName})`);
 
-                const bottleResult = await returnBottlesInventory(
-                    item.ml.toString(),
-                    item.quantity,
-                    req.user,
-                    'Invoice Deletion - Return',
-                    `Returned for invoice ${invoiceNumber} (Invoice deleted)`
-                );
-                inventoryReturned.bottles += item.quantity;
-                console.log(`    ✅ Bottles returned: ${item.ml}ml × ${item.quantity}`);
+                const normalQty = getNormalQty(item);
+                if (normalQty > 0) {
+                    await returnBottlesInventory(
+                        item.ml.toString(),
+                        normalQty,
+                        req.user,
+                        'Invoice Deletion - Return',
+                        `Returned for invoice ${invoiceNumber} (Invoice deleted)`
+                    );
+                    inventoryReturned.bottles += normalQty;
+                }
+
+                await returnFancyBottles(item.fancyBottles, req.user, invoiceNumber);
+                inventoryReturned.fancyBottles += item.quantity - normalQty;
+                console.log(`    ✅ Bottles returned: ${normalQty} normal, ${item.quantity - normalQty} fancy`);
             }
         } else {
             console.log("  ℹ️ No dispenser stock to return");
@@ -3793,6 +3792,7 @@ router.delete("/delete/:invoiceId", auth, checkInvoicePermission, async (req, re
                 alcohol: inventoryReturned.alcohol,
                 dispenser: inventoryReturned.dispenser,
                 bottles: inventoryReturned.bottles,
+                fancyBottles: inventoryReturned.fancyBottles,
                 xpOilDetails: inventoryReturned.xpOilDetails
             },
             loyaltyCoins: {

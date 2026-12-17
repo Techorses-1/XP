@@ -39,6 +39,7 @@ const workshopRoutes = require('./routes/workshops');
 const bottlesRoutes = require('./routes/inventory/bottles');
 const xpRoutes = require('./routes/inventory/xp');
 const dispenserRoutes = require('./routes/inventory/dispenser');
+const fancyBottlesRoutes = require('./routes/inventory/fancyBottles');
 
 const disposalRoutes = require('./routes/productDisposal');
 const invoiceRoutes = require('./routes/invoice');
@@ -62,6 +63,7 @@ app.use('/packages', packageRoutes);
 app.use('/workshops', workshopRoutes);
 
 app.use('/bottles', bottlesRoutes);
+app.use('/fancy-bottles', fancyBottlesRoutes);
 app.use('/xp', xpRoutes);
 app.use('/dispenser', dispenserRoutes);
 

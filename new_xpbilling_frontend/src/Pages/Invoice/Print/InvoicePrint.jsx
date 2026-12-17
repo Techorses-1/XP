@@ -102,6 +102,13 @@ const InvoicePrint = ({ invoice }) => {
     };
 
     // ============================================
+    // HELPER: Hide the product code at the end of a fancy bottle name
+    // "GOLD BOTTEL (RB-8003)" → "GOLD BOTTEL"
+    // ============================================
+    const getBottleDisplayName = (name = '') =>
+        name.replace(/\s*\(\s*[A-Z]+\s*-?\s*\d+\s*\)\s*$/i, '');
+
+    // ============================================
     // HELPER: Format Date
     // ============================================
     const formatDate = (dateString) => {
@@ -336,14 +343,27 @@ const InvoicePrint = ({ invoice }) => {
                                     else if (item.ml === 12) price = item.sellingPrice12ml;
                                     else price = item.sellingPrice6ml;
                                     const finalPrice = item.finalPrice || 0;
+                                    const unitPrice = item.unitPrice || price;
+                                    const fancyBottles = item.fancyBottles || [];
+                                    // Style for the fancy bottle lines below the oil name
+                                    const fancyLineStyle = { fontSize: '0.8em', lineHeight: '16px', marginTop: '3px' };
 
                                     return (
-                                        <tr key={`disp-${index}`}>
+                                        <tr key={`disp-${index}`} style={{ verticalAlign: 'top' }}>
                                             <td>{packages.length > 0 ? packages.length + index + 1 : index + 1}</td>
-                                            <td><strong>{item.productName}</strong></td>
-                                            <td>{item.ml}ml</td>
-                                            <td>{item.quantity}</td>
-                                            <td>{formatCurrency(price)}</td>
+                                            <td>
+                                                <strong style={{ display: 'block', lineHeight: '16px' }}>{item.productName}</strong>
+                                                {fancyBottles.map(bottle => (
+                                                    <div key={bottle.fancyBottleId} style={fancyLineStyle}> {getBottleDisplayName(bottle.name)} × {bottle.quantity}</div>
+                                                ))}
+                                            </td>
+                                            <td>
+                                                <div style={{ lineHeight: '15px' }}>{item.ml}ml</div>
+                                            </td>
+                                            <td>
+                                                <div style={{ lineHeight: '15px' }}>{item.quantity}</div>
+                                            </td>
+                                            <td>{formatCurrency(unitPrice)}</td>
                                             <td>{item.discount || 0}%</td>
                                             <td>{formatCurrency(finalPrice)}</td>
                                         </tr>

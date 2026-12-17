@@ -19,6 +19,21 @@ import html2pdf from "html2pdf.js";
 import InvoicePrint from "./Print/InvoicePrint";
 
 // ============================================
+// FANCY BOTTLE HELPERS
+// ============================================
+const getFancyQty = (item) =>
+    (item.fancyBottles || []).reduce((sum, b) => sum + (Number(b.quantity) || 0), 0);
+
+const getFancyTotal = (item) =>
+    (item.fancyBottles || []).reduce((sum, b) => sum + (Number(b.sellingPrice) || 0) * (Number(b.quantity) || 0), 0);
+
+const toFancyPayload = (item) => (item.fancyBottles || []).map(b => ({
+    fancyBottleId: b.fancyBottleId,
+    quantity: Number(b.quantity),
+    sellingPrice: Number(b.sellingPrice)
+}));
+
+// ============================================
 // CONFIRMATION MODAL
 // ============================================
 const ConfirmationModal = ({
@@ -283,11 +298,18 @@ const InvoiceDetailsModal = ({
                                                     const discountPercent = item.discount || 0;
                                                     const discountAmt = (unitPrice * discountPercent) / 100;
                                                     const finalUnitPrice = unitPrice - discountAmt;
-                                                    const totalPrice = finalUnitPrice * item.quantity;
+                                                    const totalPrice = finalUnitPrice * item.quantity + getFancyTotal(item);
 
                                                     return (
                                                         <tr key={idx}>
-                                                            <td>{item.productName}</td>
+                                                            <td>
+                                                                {item.productName}
+                                                                {(item.fancyBottles || []).map(b => (
+                                                                    <div className="inv-fancy-detail" key={b.fancyBottleId}>
+                                                                        {b.name} × {b.quantity} @ ₹{Number(b.sellingPrice).toFixed(2)}
+                                                                    </div>
+                                                                ))}
+                                                            </td>
                                                             <td>{item.ml}ml</td>
                                                             <td>{item.quantity}</td>
                                                             <td>₹{unitPrice.toFixed(2)}</td>
@@ -579,6 +601,13 @@ const Invoice = () => {
     const [dispenserML, setDispenserML] = useState("");
     const [dispenserQty, setDispenserQty] = useState("");
 
+    // ========== FANCY BOTTLES ==========
+    const [fancyBottles, setFancyBottles] = useState([]);
+    // Bottles already on the invoice being edited (they return to stock on update)
+    const [editFancyLines, setEditFancyLines] = useState([]);
+    // Dispenser line index whose fancy bottle dropdown is open
+    const [fancyPickerIndex, setFancyPickerIndex] = useState(null);
+
     // ========== RECENT WORKSHOP ==========
     const [recentWorkshop, setRecentWorkshop] = useState(null);
 
@@ -708,7 +737,22 @@ const Invoice = () => {
         }
     };
 
+    const fetchFancyBottles = async () => {
+        try {
+            const response = await fetch(
+                `${import.meta.env.VITE_API_URL}/fancy-bottles/get-available`,
+                { credentials: 'include' }
+            );
+            if (!response.ok) throw new Error('Failed to fetch fancy bottles');
+            setFancyBottles(await response.json());
+        } catch (error) {
+            console.error("Error fetching fancy bottles:", error);
+            toast.error("Failed to fetch fancy bottles");
+        }
+    };
+
     useEffect(() => {
+        fetchFancyBottles();
         fetchCustomers();
         fetchPackages();
         fetchXPOils();
@@ -898,9 +942,12 @@ const Invoice = () => {
             const finalUnitPrice = unitPrice - discountAmt;
             const itemTotal = finalUnitPrice * item.quantity;
 
-            dispOriginalTotal += unitPrice * item.quantity;
+            const fancyTotal = getFancyTotal(item);
+
+            // Discount is on oil only, fancy bottles are added on top
+            dispOriginalTotal += unitPrice * item.quantity + fancyTotal;
             dispDiscountTotal += discountAmt * item.quantity;
-            dispFinalTotal += itemTotal;
+            dispFinalTotal += itemTotal + fancyTotal;
         });
 
         setDispenserOriginalTotal(dispOriginalTotal);
@@ -1208,7 +1255,8 @@ const Invoice = () => {
                 sellingPrice6ml: dispenserSelect.data?.sellingPrice6ml || 0,
                 sellingPrice12ml: dispenserSelect.data?.sellingPrice12ml || 0,
 
-                discount: 0
+                discount: 0,
+                fancyBottles: []
             }
         ]);
 
@@ -1231,6 +1279,7 @@ const Invoice = () => {
     const handleRemoveDispenser = (index) => {
         const newItems = dispenserItems.filter((_, i) => i !== index);
         setDispenserItems(newItems);
+        setFancyPickerIndex(null);
     };
 
     const handleUpdateDispenserDiscount = (index, newDiscount) => {
@@ -1248,6 +1297,7 @@ const Invoice = () => {
             const newTotalML = ml * item.quantity;
             item.ml = ml;
             item.totalML = newTotalML;
+            item.fancyBottles = [];
             let price;
             if (ml === 3) price = item.sellingPrice3ml;
             else if (ml === 12) price = item.sellingPrice12ml;
@@ -1262,11 +1312,112 @@ const Invoice = () => {
         const qty = parseInt(newQty);
         if (!isNaN(qty) && qty > 0) {
             const item = updatedItems[index];
+            if (qty < getFancyQty(item)) {
+                toast.error("Reduce fancy bottle quantity first");
+                return;
+            }
             const newTotalML = item.ml * qty;
             item.quantity = qty;
             item.totalML = newTotalML;
             setDispenserItems(updatedItems);
         }
+    };
+
+    // ============================================
+    // FANCY BOTTLE HANDLERS
+    // ============================================
+    // Stock that can be used on this invoice for one bottle
+    const getFancyStock = (fancyBottleId) => {
+        const inStock = fancyBottles.find(b => b.fancyBottleId === fancyBottleId)?.quantity || 0;
+        const returning = editFancyLines
+            .filter(b => b.fancyBottleId === fancyBottleId)
+            .reduce((sum, b) => sum + b.quantity, 0);
+        return inStock + returning;
+    };
+
+    // Stock left after what is already selected on all lines
+    const getFancyRemaining = (fancyBottleId) =>
+        getFancyStock(fancyBottleId) - dispenserItems.reduce((sum, item) =>
+            sum + getFancyQty({ fancyBottles: (item.fancyBottles || []).filter(b => b.fancyBottleId === fancyBottleId) }), 0);
+
+    // Dropdown options: same ML, not already on this line, stock left
+    const getFancyOptions = (item) => {
+        const all = [...fancyBottles];
+        editFancyLines.forEach(line => {
+            if (!all.some(b => b.fancyBottleId === line.fancyBottleId)) all.push(line);
+        });
+
+        return all
+            .filter(b => b.ml === item.ml)
+            .filter(b => !(item.fancyBottles || []).some(x => x.fancyBottleId === b.fancyBottleId))
+            .filter(b => getFancyRemaining(b.fancyBottleId) > 0)
+            .map(b => ({
+                value: b.fancyBottleId,
+                label: `${b.name} - ₹${b.sellingPrice} (Stock: ${getFancyRemaining(b.fancyBottleId)})`,
+                data: b
+            }));
+    };
+
+    const updateFancyLines = (index, getLines) => {
+        setDispenserItems(prev => prev.map((item, i) =>
+            i === index ? { ...item, fancyBottles: getLines(item.fancyBottles || []) } : item
+        ));
+    };
+
+    const handleAddFancyBottle = (index, selected) => {
+        if (!selected) return;
+        const bottle = selected.data;
+        updateFancyLines(index, lines => [...lines, {
+            fancyBottleId: bottle.fancyBottleId,
+            name: bottle.name,
+            ml: bottle.ml,
+            quantity: 1,
+            sellingPrice: bottle.sellingPrice
+        }]);
+        setFancyPickerIndex(null);
+    };
+
+    const handleFancyQuantity = (index, fancyBottleId, value) => {
+        const qty = parseInt(value);
+        if (isNaN(qty) || qty < 1) return;
+
+        const item = dispenserItems[index];
+        const current = item.fancyBottles.find(b => b.fancyBottleId === fancyBottleId).quantity;
+
+        if (getFancyQty(item) - current + qty > item.quantity) {
+            toast.error(`Fancy bottles cannot be more than item quantity (${item.quantity})`);
+            return;
+        }
+        if (qty - current > getFancyRemaining(fancyBottleId)) {
+            toast.error(`Only ${getFancyRemaining(fancyBottleId) + current} in stock`);
+            return;
+        }
+        updateFancyLines(index, lines => lines.map(b =>
+            b.fancyBottleId === fancyBottleId ? { ...b, quantity: qty } : b
+        ));
+    };
+
+    const handleFancyPrice = (index, fancyBottleId, value) => {
+        if (value !== "" && Number(value) < 0) return;
+        updateFancyLines(index, lines => lines.map(b =>
+            b.fancyBottleId === fancyBottleId ? { ...b, sellingPrice: value } : b
+        ));
+    };
+
+    const handleRemoveFancyBottle = (index, fancyBottleId) => {
+        updateFancyLines(index, lines => lines.filter(b => b.fancyBottleId !== fancyBottleId));
+    };
+
+    const validateFancyBottles = () => {
+        for (const item of dispenserItems) {
+            if ((item.fancyBottles || []).some(b => b.sellingPrice === "")) {
+                return `${item.productName}: please enter the fancy bottle price`;
+            }
+            if (getFancyQty(item) > item.quantity) {
+                return `${item.productName}: fancy bottles cannot be more than quantity`;
+            }
+        }
+        return null;
     };
 
     // ============================================
@@ -1282,6 +1433,7 @@ const Invoice = () => {
 
     const handleCloseDispenser = () => {
         setDispenserItems([]);
+        setFancyPickerIndex(null);
         setDispenserSelect(null);
         setDispenserML("");
         setDispenserQty("");
@@ -1463,6 +1615,12 @@ const Invoice = () => {
                 return;
             }
 
+            const fancyError = validateFancyBottles();
+            if (fancyError) {
+                toast.error(fancyError);
+                return;
+            }
+
             setIsSubmitting(true);
 
             const payload = {
@@ -1486,7 +1644,8 @@ const Invoice = () => {
                     ml: item.ml,
                     quantity: item.quantity,
                     unitPrice: item.unitPrice || 0,
-                    discount: item.discount || 0
+                    discount: item.discount || 0,
+                    fancyBottles: toFancyPayload(item)
                 })),
                 promoCode: selectedPromo?.code || null,
                 paymentStatus: paymentStatus,
@@ -1523,6 +1682,7 @@ const Invoice = () => {
             handleWhatsApp(result.invoice);
 
             resetForm();
+            fetchFancyBottles();
             fetchAllInvoices();
 
         } catch (error) {
@@ -1559,6 +1719,12 @@ const Invoice = () => {
                 return;
             }
 
+            const fancyError = validateFancyBottles();
+            if (fancyError) {
+                toast.error(fancyError);
+                return;
+            }
+
             setIsUpdating(true);
 
             const payload = {
@@ -1575,7 +1741,8 @@ const Invoice = () => {
                     ml: item.ml,
                     quantity: item.quantity,
                     unitPrice: item.unitPrice || 0,
-                    discount: item.discount || 0
+                    discount: item.discount || 0,
+                    fancyBottles: toFancyPayload(item)
                 })),
                 promoCode: selectedPromo?.code || null,
                 paymentStatus: paymentStatus,
@@ -1604,6 +1771,7 @@ const Invoice = () => {
             resetForm();
             setIsEditing(false);
             setEditingInvoiceId(null);
+            fetchFancyBottles();
             fetchAllInvoices();
 
         } catch (error) {
@@ -1651,6 +1819,7 @@ const Invoice = () => {
 
             setShowDeleteModal(false);
             setDeletingInvoice(null);
+            fetchFancyBottles();
             fetchAllInvoices();
 
         } catch (error) {
@@ -1672,6 +1841,8 @@ const Invoice = () => {
         setSelectedWorkshop(null);
         setPackageItems([]);
         setDispenserItems([]);
+        setEditFancyLines([]);
+        setFancyPickerIndex(null);
         setSelectedPromo(null);
         setPaymentStatus("Cash");
         setNotes("");
@@ -1867,6 +2038,10 @@ const Invoice = () => {
             setPackageItems(loadedBlocks);
 
             // Load dispenser items
+            await fetchFancyBottles();
+            setFancyPickerIndex(null);
+            setEditFancyLines((invoice.dispenserItems || []).flatMap(item => item.fancyBottles || []));
+            setDispenserItems([]);
             if (invoice.hasDispenser && invoice.dispenserItems.length > 0) {
                 const items = invoice.dispenserItems.map(item => ({
                     xpId: item.xpId,
@@ -1878,7 +2053,8 @@ const Invoice = () => {
                     sellingPrice3ml: item.sellingPrice3ml || 0,
                     sellingPrice6ml: item.sellingPrice6ml || 0,
                     sellingPrice12ml: item.sellingPrice12ml || 0,
-                    discount: item.discount || 0
+                    discount: item.discount || 0,
+                    fancyBottles: (item.fancyBottles || []).map(b => ({ ...b }))
                 }));
                 setDispenserItems(items);
             }
@@ -2712,61 +2888,134 @@ const Invoice = () => {
                                                     const unitPrice = item.unitPrice || price;
                                                     const discountAmt = (unitPrice * (item.discount || 0)) / 100;
                                                     const finalUnitPrice = unitPrice - discountAmt;
-                                                    const totalPrice = finalUnitPrice * item.quantity;
+                                                    const totalPrice = finalUnitPrice * item.quantity + getFancyTotal(item);
+                                                    const fancyQty = getFancyQty(item);
 
                                                     return (
-                                                        <tr key={index}>
-                                                            <td>{item.productName}</td>
-                                                            <td>{item.ml}ml</td>
-                                                            <td>
-                                                                <input
-                                                                    type="number"
-                                                                    min="1"
-                                                                    value={item.quantity}
-                                                                    onChange={(e) => handleUpdateDispenserQuantity(index, e.target.value)}
-                                                                    className="inv-edit-input"
-                                                                />
-                                                            </td>
-                                                            <td>
-                                                                <input
-                                                                    type="number"
-                                                                    min="0"
-                                                                    step="0.01"
-                                                                    value={unitPrice}
-                                                                    onChange={(e) => handleUpdateDispenserUnitPrice(index, e.target.value)}
-                                                                    className="inv-edit-input inv-unit-price-input"
-                                                                />
-                                                            </td>
-                                                            <td>
-                                                                <input
-                                                                    type="number"
-                                                                    min="0"
-                                                                    max="100"
-                                                                    step="0.01"
-                                                                    value={item.discount || 0}
-                                                                    onChange={(e) => handleUpdateDispenserDiscount(index, e.target.value)}
-                                                                    className="inv-discount-input"
-                                                                />
-                                                                <span className="inv-discount-percent">%</span>
-                                                            </td>
-                                                            <td className="inv-final-price-cell">
-                                                                ₹{totalPrice.toFixed(2)}
-                                                                {item.discount > 0 && (
-                                                                    <span className="inv-original-price-small">
-                                                                        (₹{(unitPrice * item.quantity).toFixed(2)})
-                                                                    </span>
-                                                                )}
-                                                            </td>
-                                                            <td>
-                                                                <button
-                                                                    className="inv-remove-btn"
-                                                                    onClick={() => handleRemoveDispenser(index)}
-                                                                    type="button"
-                                                                >
-                                                                    <FaTrash />
-                                                                </button>
-                                                            </td>
-                                                        </tr>
+                                                        <React.Fragment key={`${item.xpId}-${item.ml}`}>
+                                                            <tr>
+                                                                <td>{item.productName}</td>
+                                                                <td>{item.ml}ml</td>
+                                                                <td>
+                                                                    <input
+                                                                        type="number"
+                                                                        min="1"
+                                                                        value={item.quantity}
+                                                                        onChange={(e) => handleUpdateDispenserQuantity(index, e.target.value)}
+                                                                        className="inv-edit-input"
+                                                                    />
+                                                                </td>
+                                                                <td>
+                                                                    <input
+                                                                        type="number"
+                                                                        min="0"
+                                                                        step="0.01"
+                                                                        value={unitPrice}
+                                                                        onChange={(e) => handleUpdateDispenserUnitPrice(index, e.target.value)}
+                                                                        className="inv-edit-input inv-unit-price-input"
+                                                                    />
+                                                                </td>
+                                                                <td>
+                                                                    <input
+                                                                        type="number"
+                                                                        min="0"
+                                                                        max="100"
+                                                                        step="0.01"
+                                                                        value={item.discount || 0}
+                                                                        onChange={(e) => handleUpdateDispenserDiscount(index, e.target.value)}
+                                                                        className="inv-discount-input"
+                                                                    />
+                                                                    <span className="inv-discount-percent">%</span>
+                                                                </td>
+                                                                <td className="inv-final-price-cell">
+                                                                    ₹{totalPrice.toFixed(2)}
+                                                                    {item.discount > 0 && (
+                                                                        <span className="inv-original-price-small">
+                                                                            (₹{(unitPrice * item.quantity + getFancyTotal(item)).toFixed(2)})
+                                                                        </span>
+                                                                    )}
+                                                                </td>
+                                                                <td>
+                                                                    <button
+                                                                        className="inv-remove-btn"
+                                                                        onClick={() => handleRemoveDispenser(index)}
+                                                                        type="button"
+                                                                    >
+                                                                        <FaTrash />
+                                                                    </button>
+                                                                </td>
+                                                            </tr>
+                                                            <tr className="inv-fancy-row">
+                                                                <td colSpan="7">
+                                                                    <div className="inv-fancy-box">
+                                                                        {(item.fancyBottles || []).map(bottle => (
+                                                                            <div className="inv-fancy-line" key={bottle.fancyBottleId}>
+                                                                                <span className="inv-fancy-name">{bottle.name} ({bottle.ml}ml)</span>
+                                                                                <label>
+                                                                                    Qty
+                                                                                    <input
+                                                                                        type="number"
+                                                                                        min="1"
+                                                                                        value={bottle.quantity}
+                                                                                        onChange={(e) => handleFancyQuantity(index, bottle.fancyBottleId, e.target.value)}
+                                                                                        className="inv-edit-input"
+                                                                                    />
+                                                                                </label>
+                                                                                <label>
+                                                                                    Price (₹)
+                                                                                    <input
+                                                                                        type="number"
+                                                                                        min="0"
+                                                                                        step="0.01"
+                                                                                        value={bottle.sellingPrice}
+                                                                                        onChange={(e) => handleFancyPrice(index, bottle.fancyBottleId, e.target.value)}
+                                                                                        className="inv-edit-input inv-unit-price-input"
+                                                                                    />
+                                                                                </label>
+                                                                                <strong>₹{getFancyTotal({ fancyBottles: [bottle] }).toFixed(2)}</strong>
+                                                                                <button
+                                                                                    className="inv-remove-btn"
+                                                                                    onClick={() => handleRemoveFancyBottle(index, bottle.fancyBottleId)}
+                                                                                    type="button"
+                                                                                >
+                                                                                    <FaTrash />
+                                                                                </button>
+                                                                            </div>
+                                                                        ))}
+
+                                                                        <div className="inv-fancy-actions">
+                                                                            {fancyPickerIndex === index ? (
+                                                                                <div className="inv-fancy-picker">
+                                                                                    <Select
+                                                                                        options={getFancyOptions(item)}
+                                                                                        value={null}
+                                                                                        onChange={(selected) => handleAddFancyBottle(index, selected)}
+                                                                                        onBlur={() => setFancyPickerIndex(null)}
+                                                                                        placeholder={`Select ${item.ml}ml fancy bottle...`}
+                                                                                        noOptionsMessage={() => `No ${item.ml}ml fancy bottles in stock`}
+                                                                                        styles={customSelectStyles}
+                                                                                        menuPosition="fixed"
+                                                                                        autoFocus
+                                                                                        defaultMenuIsOpen
+                                                                                    />
+                                                                                </div>
+                                                                            ) : fancyQty < item.quantity && (
+                                                                                <button
+                                                                                    className="inv-add-fancy-btn"
+                                                                                    onClick={() => setFancyPickerIndex(index)}
+                                                                                    type="button"
+                                                                                >
+                                                                                    <FaPlus /> Fancy Bottle
+                                                                                </button>
+                                                                            )}
+                                                                            <small className="inv-hint">
+                                                                                Fancy: {fancyQty} | Normal bottles: {item.quantity - fancyQty}
+                                                                            </small>
+                                                                        </div>
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        </React.Fragment>
                                                     );
                                                 })}
                                             </tbody>

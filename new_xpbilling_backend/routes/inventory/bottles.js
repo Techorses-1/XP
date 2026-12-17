@@ -44,7 +44,10 @@ const INVOICE_RELATED_REASONS = [
     'Invoice Return',
     'Invoice Deletion - Return',
     'Invoice Edit - Return',
-    'Invoice Edit - New Reduction'
+    'Invoice Edit - New Reduction',
+    // Old package edit returns (saved with these reasons earlier)
+    'Invoice Edit - Changed - Return',
+    'Invoice Edit - Removed - Return'
 ];
 
 // ============================================
@@ -543,8 +546,9 @@ router.post("/add-stock", auth, checkInventoryPermission, async (req, res) => {
         const inventory = await getOrCreateInventoryItem(mlSize, itemType, req.user);
 
         const oldQuantity = inventory.quantity;
-        const oldTotalCost = inventory.totalCost || 0;
         const oldAvgPrice = inventory.avgPurchasePrice || 0;
+        // Value of stock in hand only (sold pieces must not count)
+        const oldTotalCost = oldQuantity * oldAvgPrice;
         const qty = parseInt(quantity);
         const price = parseFloat(purchasePrice);
 
@@ -695,8 +699,9 @@ router.post("/bulk-upload", auth, checkInventoryPermission, upload.single('file'
                 const inventory = await getOrCreateInventoryItem(mlSizeTrim, itemTypeTrim, req.user);
 
                 const oldQuantity = inventory.quantity;
-                const oldTotalCost = inventory.totalCost || 0;
                 const oldAvgPrice = inventory.avgPurchasePrice || 0;
+                // Value of stock in hand only (sold pieces must not count)
+                const oldTotalCost = oldQuantity * oldAvgPrice;
                 const newQuantity = oldQuantity + qty;
                 const newTotalCost = oldTotalCost + (qty * price);
                 const newAvgPrice = newTotalCost / newQuantity;
@@ -1206,7 +1211,7 @@ router.get("/export", auth, async (req, res) => {
             const totalQuantity = item.quantity || 0;
             const minStock = item.minStock || 5;
             const avgPrice = item.avgPurchasePrice || 0;
-            const totalCost = item.totalCost || 0;
+            const totalCost = totalQuantity * avgPrice;
 
             let stockStatus = 'Healthy';
             if (totalQuantity === 0) {
